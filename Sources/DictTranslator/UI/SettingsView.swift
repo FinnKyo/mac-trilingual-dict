@@ -97,8 +97,12 @@ private struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
-        // 用户可能在 Finder 里删掉了模型文件，打开设置、切回 App 时重新检查
-        .onAppear { downloader.refreshInstalled() }
+        // 用户可能在 Finder 里删掉了模型文件，或外部修改了引擎顺序，打开设置、切回 App 时重新检查
+        .onAppear {
+            order = TranslationEngine.order
+            disabled = TranslationEngine.disabled
+            downloader.refreshInstalled()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             downloader.refreshInstalled()
         }
@@ -191,7 +195,15 @@ private struct EngineRow: View {
         case .idle:
             Text(downloader.installed.contains(model) ? "已下载 · \(model.subtitle)" : "\(model.subtitle) · \(model.sizeText)")
                 .font(.caption).foregroundStyle(.secondary)
+            if model == .hyMT2_7B, Self.physicalMemoryGB < 16 {
+                Text("本机内存 \(Self.physicalMemoryGB) GB，运行 7B 可能较卡，建议优先使用 1.8B")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
         }
+    }
+
+    private static var physicalMemoryGB: Int {
+        Int((Double(ProcessInfo.processInfo.physicalMemory) / (1024 * 1024 * 1024)).rounded())
     }
 
     @ViewBuilder private func actions(_ model: LocalModel) -> some View {
@@ -295,6 +307,7 @@ private struct SelectionSettings: View {
 
 private struct PermissionSettings: View {
     @ObservedObject var state: SettingsState
+    @State private var shortcutRevision = 0
 
     var body: some View {
         Form {
@@ -328,10 +341,15 @@ private struct PermissionSettings: View {
                     Text("• \(shortcut(.translateSelection)) 直接翻译当前选中的文字")
                     Text("• 输入中文同时显示英语和日语，输入英语或日语显示中文")
                 }
+                .id(shortcutRevision)
                 .font(.callout)
             }
         }
         .formStyle(.grouped)
+        .onAppear { shortcutRevision += 1 }
+        .onChange(of: state.tab) { _, tab in
+            if tab == .permissions { shortcutRevision += 1 }
+        }
     }
 
     /// 显示用户当前设置的快捷键（可在「通用」中修改）

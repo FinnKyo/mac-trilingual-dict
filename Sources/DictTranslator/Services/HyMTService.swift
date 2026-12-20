@@ -7,17 +7,20 @@ import llama
 /// - 涉及中文的方向用中文指令（语言名用中文全称），其余用英文指令（语言名用英文全称）
 /// - temperature 0.7 / top_p 0.6 / top_k 20 / repetition_penalty 1.05 / max_tokens 4096
 enum HyMTService {
-    static func translate(_ text: String, from: Lang, to: Lang, model: LocalModel) async throws -> String {
+    static func translate(_ text: String, from: Lang, to: Lang, model: LocalModel,
+                          onPartial: (@Sendable (String) -> Void)? = nil) async throws -> String {
         guard model.isInstalled else {
             throw TranslatorError.unavailable("尚未下载 \(model.displayName) 模型（设置 › 通用 › 句子翻译服务）")
         }
         let prompt = chatPrompt(instruction(for: text, from: from, to: to), model: model)
         let flag = CancelFlag()
         LlamaRunner.markUsed()
+        LlamaRunner.register(flag)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 LlamaRunner.shared.queue.async {
-                    cont.resume(with: Result { try LlamaRunner.shared.generate(prompt: prompt, model: model, cancel: flag) })
+                    defer { LlamaRunner.unregister(flag) }
+                    cont.resume(with: Result { try LlamaRunner.shared.generate(prompt: prompt, model: model, cancel: flag, onPartial: onPartial) })
                 }
             }
         } onCancel: {
@@ -95,17 +98,35 @@ final class LlamaRunner: @unchecked Sendable {
 
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var used = false
-    /// 正在进行的推理（退出时中断它）
-    private var current: CancelFlag?
+    nonisolated(unsafe) private static var shuttingDown = false
+    /// 所有正在运行或排队等待的推理任务（退出时一并取消，避免排在后面的第二个目标语言继续跑完阻塞退出）
+    nonisolated(unsafe) private static var activeFlags: [ObjectIdentifier: CancelFlag] = [:]
 
     static func markUsed() { stateLock.withLock { used = true } }
     static var isUsed: Bool { stateLock.withLock { used } }
 
-    /// 进程退出时（菜单退出、exit() 等所有途径）中断正在进行的推理并释放模型：模型还在内存里时退出，
+    static func register(_ flag: CancelFlag) {
+        let shouldCancel = stateLock.withLock { () -> Bool in
+            if shuttingDown { return true }
+            activeFlags[ObjectIdentifier(flag)] = flag
+            return false
+        }
+        if shouldCancel { flag.cancel() }
+    }
+
+    static func unregister(_ flag: CancelFlag) {
+        stateLock.withLock { _ = activeFlags.removeValue(forKey: ObjectIdentifier(flag)) }
+    }
+
+    /// 进程退出时（菜单退出、exit() 等所有途径）中断所有进行中及排队的推理并释放模型：模型还在内存里时退出，
     /// llama.cpp 的 Metal 资源会在进程退出时触发断言崩溃。从没用过本地模型时什么都不做，不初始化 llama
     static func shutdownIfUsed() {
         guard isUsed else { return }
-        stateLock.withLock { shared.current }?.cancel()
+        let flags: [CancelFlag] = stateLock.withLock {
+            shuttingDown = true
+            return Array(activeFlags.values)
+        }
+        flags.forEach { $0.cancel() }
         shared.queue.sync { shared.unloadAll() }
     }
 
@@ -117,7 +138,9 @@ final class LlamaRunner: @unchecked Sendable {
     private let maxOutputTokens = 4096
     private let contextSize: UInt32 = 4096
     private let batchSize: UInt32 = 2048
-    /// 闲置这么久自动释放模型（切换到其他翻译服务时立即释放）
+    /// prefill 分块大小：每 512 token 检查一次取消，CPU/Intel 上响应更快
+    private let prefillChunkSize = 512
+    /// 闲置这么久自动释放模型（切换到其他翻译服务或系统内存紧张时立即释放）
     private let idleUnloadSeconds: TimeInterval = 3 * 60
 
     private var loaded: LocalModel?
@@ -126,6 +149,7 @@ final class LlamaRunner: @unchecked Sendable {
     private var lastUsed = Date()
     private var unloadScheduled = false
     private var exitHandlerInstalled = false
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     /// generation_config.json 里的 eos_token_id（llama.cpp 未必把它们都标记为结束符，按文本再判一次）
     private func stopPieces(_ model: LocalModel) -> Set<String> {
@@ -138,14 +162,20 @@ final class LlamaRunner: @unchecked Sendable {
     private init() {
         llama_log_set({ _, _, _ in }, nil)
         llama_backend_init()
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        src.setEventHandler { [weak self] in
+            self?.unloadAll()
+        }
+        src.resume()
+        memoryPressureSource = src
     }
 
-    func generate(prompt: ChatPrompt, model target: LocalModel, cancel: CancelFlag) throws -> String {
+    func generate(prompt: ChatPrompt, model target: LocalModel, cancel: CancelFlag,
+                  onPartial: (@Sendable (String) -> Void)? = nil) throws -> String {
         dispatchPrecondition(condition: .onQueue(queue))
-        Self.stateLock.withLock { current = cancel }
-        defer { Self.stateLock.withLock { current = nil } }
         if cancel.isCancelled { throw CancellationError() }
         try load(target)
+        if cancel.isCancelled { throw CancellationError() }
         guard let model, let context, let vocab = llama_model_get_vocab(model) else {
             throw TranslatorError.unavailable("\(target.displayName) 模型加载失败")
         }
@@ -166,7 +196,7 @@ final class LlamaRunner: @unchecked Sendable {
         var offset = 0
         while offset < tokens.count {
             if cancel.isCancelled { throw CancellationError() }
-            let n = min(Int(batchSize), tokens.count - offset)
+            let n = min(prefillChunkSize, tokens.count - offset)
             let rc = tokens.withUnsafeMutableBufferPointer { buf in
                 llama_decode(context, llama_batch_get_one(buf.baseAddress! + offset, Int32(n)))
             }
@@ -180,6 +210,7 @@ final class LlamaRunner: @unchecked Sendable {
         var output = Data()
         var piece = [CChar](repeating: 0, count: 256)
         let stops = stopPieces(target)
+        var lastEmit = Date.distantPast
         // 译文长度与原文相当；远超原文说明模型在重复，及时停下（调用方已按段落切分，正常不会碰到）
         let limit = min(maxOutputTokens, Int(contextSize) - tokens.count, max(256, userTokens.count * 4))
         for _ in 0..<limit {
@@ -195,18 +226,48 @@ final class LlamaRunner: @unchecked Sendable {
                 if attr & LLAMA_TOKEN_ATTR_CONTROL.rawValue != 0 { continue } // 其他控制标记不输出
             }
             output.append(contentsOf: bytes)
+            if let onPartial {
+                let now = Date()
+                if now.timeIntervalSince(lastEmit) >= 0.06 || bytes.contains(0x0A) {
+                    if let partial = Self.validUTF8Prefix(of: output), !partial.isEmpty {
+                        lastEmit = now
+                        onPartial(partial)
+                    }
+                }
+            }
             let rc = llama_decode(context, llama_batch_get_one(&token, 1))
             guard rc == 0 else { throw TranslatorError.unavailable("本地模型推理失败（\(rc)）") }
         }
         tokens.removeAll()
 
-        let text = String(decoding: output, as: UTF8.self)
-            .components(separatedBy: "\n")
-            .map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = Self.cleanOutput(String(decoding: output, as: UTF8.self))
         guard !text.isEmpty else { throw TranslatorError.empty }
         return text
+    }
+
+    private static let trailingSpacesRegex = try! NSRegularExpression(pattern: "\\s+$")
+
+    private static func cleanOutput(_ raw: String) -> String {
+        raw.components(separatedBy: "\n")
+            .map { line in
+                let range = NSRange(line.startIndex..., in: line)
+                return trailingSpacesRegex.stringByReplacingMatches(in: line, range: range, withTemplate: "")
+            }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 截取完整 UTF-8 前缀（流式输出时单个汉字可能跨两个 token，避免末尾出现乱码替换符）
+    private static func validUTF8Prefix(of data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        let maxTrim = min(3, data.count)
+        for trim in 0...maxTrim {
+            let slice = trim == 0 ? data : data.dropLast(trim)
+            if let s = String(data: slice, encoding: .utf8) {
+                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return nil
     }
 
     /// 官方推荐参数：repetition_penalty 1.05 → top_k 20 → top_p 0.6 → temperature 0.7 → 随机采样
@@ -243,6 +304,9 @@ final class LlamaRunner: @unchecked Sendable {
         var cparams = llama_context_default_params()
         cparams.n_ctx = contextSize
         cparams.n_batch = batchSize
+        let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        cparams.n_threads = Int32(max(2, min(8, cores / 2 + (cores <= 4 ? 1 : 0))))
+        cparams.n_threads_batch = Int32(max(2, min(12, cores)))
         guard let c = llama_init_from_model(m, cparams) else {
             llama_model_free(m)
             throw TranslatorError.unavailable("\(target.displayName) 初始化失败（内存不足？）")

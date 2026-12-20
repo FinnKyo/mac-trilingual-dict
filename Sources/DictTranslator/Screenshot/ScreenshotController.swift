@@ -9,7 +9,7 @@ final class ScreenshotController {
     func start() {
         guard !running else { return }
         guard Permissions.hasScreenRecording else {
-            Permissions.requestScreenRecording()
+            // 不在弹窗前同时触发 CGRequestScreenCaptureAccess()，避免系统授权框和应用弹窗同时抢焦点
             let alert = NSAlert()
             alert.messageText = "需要「屏幕录制」权限"
             alert.informativeText = "截图翻译需要屏幕录制权限。请在「系统设置 › 隐私与安全性 › 屏幕与系统音频录制」中勾选「中日英辞典」，然后点「重新打开 App」使权限生效。"
@@ -18,8 +18,11 @@ final class ScreenshotController {
             alert.addButton(withTitle: "取消")
             NSApp.activate(ignoringOtherApps: true)
             switch alert.runModal() {
-            case .alertFirstButtonReturn: Permissions.openScreenRecordingSettings()
-            case .alertSecondButtonReturn: AppController.shared.relaunch()
+            case .alertFirstButtonReturn:
+                Permissions.requestScreenRecording()
+                Permissions.openScreenRecordingSettings()
+            case .alertSecondButtonReturn:
+                AppController.shared.relaunch()
             default: break
             }
             return

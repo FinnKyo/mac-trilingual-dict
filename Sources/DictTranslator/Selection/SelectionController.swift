@@ -156,10 +156,11 @@ final class SelectionController: NSObject {
     }
 }
 
-/// 划词后出现的小图标，鼠标移入即触发
+/// 划词后出现的小图标，鼠标短暂悬停（100ms 防误触）或点击即触发
 final class HoverIconView: NSView {
     var onHover: (() -> Void)?
     private var tracking: NSTrackingArea?
+    private var hoverWork: DispatchWorkItem?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -185,7 +186,25 @@ final class HoverIconView: NSView {
         tracking = t
     }
 
-    override func mouseEntered(with event: NSEvent) { onHover?() }
-    override func mouseDown(with event: NSEvent) { onHover?() }
+    override func mouseEntered(with event: NSEvent) {
+        hoverWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.onHover?()
+        }
+        hoverWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverWork?.cancel()
+        hoverWork = nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        hoverWork?.cancel()
+        hoverWork = nil
+        onHover?()
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

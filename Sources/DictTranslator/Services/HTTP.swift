@@ -92,19 +92,117 @@ enum HTTP {
         req.httpBody = form.map { "\($0.key)=\(encodeQueryValue($0.value))" }.joined(separator: "&").data(using: .utf8)
         return req
     }
+
+    /// 异步等待一个共享 Task，同时允许当前调用方被取消时立即返回 CancellationError，而不中断共享 Task 本身
+    static func awaitCancellable<T: Sendable>(_ task: Task<T, Error>) async throws -> T {
+        try Task.checkCancellation()
+        let box = CancellableWaitBox<T>()
+        Task {
+            do { box.finish(.success(try await task.value)) }
+            catch { box.finish(.failure(error)) }
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                box.install(cont)
+            }
+        } onCancel: {
+            box.finish(.failure(CancellationError()))
+        }
+    }
 }
 
-/// NSCache 只能存对象，这里包一层以便缓存结构体、可选值
-final class Cache<Value> {
-    private final class Box { let value: Value; init(_ v: Value) { value = v } }
+private final class CancellableWaitBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var result: Result<T, Error>?
+
+    func install(_ cont: CheckedContinuation<T, Error>) {
+        let ready: Result<T, Error>? = lock.withLock {
+            if let r = result { return r }
+            continuation = cont
+            return nil
+        }
+        if let ready { cont.resume(with: ready) }
+    }
+
+    func finish(_ r: Result<T, Error>) {
+        let cont: CheckedContinuation<T, Error>? = lock.withLock {
+            guard result == nil else { return nil }
+            result = r
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        cont?.resume(with: r)
+    }
+}
+
+/// NSCache 只能存对象，这里包一层以便缓存结构体、可选值；支持条目上限与可选过期时间（TTL）
+final class Cache<Value>: @unchecked Sendable {
+    private final class Box {
+        let value: Value
+        let expiresAt: Date?
+        init(_ v: Value, expiresAt: Date?) {
+            self.value = v
+            self.expiresAt = expiresAt
+        }
+    }
     private let storage = NSCache<NSString, Box>()
+    private let ttl: TimeInterval?
+
+    init(countLimit: Int = 500, ttl: TimeInterval? = nil) {
+        self.ttl = ttl
+        storage.countLimit = countLimit
+    }
 
     subscript(key: String) -> Value? {
-        get { storage.object(forKey: key as NSString)?.value }
-        set {
-            if let newValue { storage.setObject(Box(newValue), forKey: key as NSString) }
-            else { storage.removeObject(forKey: key as NSString) }
+        get {
+            guard let box = storage.object(forKey: key as NSString) else { return nil }
+            if let exp = box.expiresAt, Date() >= exp {
+                storage.removeObject(forKey: key as NSString)
+                return nil
+            }
+            return box.value
         }
+        set {
+            if let newValue {
+                let exp = ttl.map { Date().addingTimeInterval($0) }
+                storage.setObject(Box(newValue, expiresAt: exp), forKey: key as NSString)
+            } else {
+                storage.removeObject(forKey: key as NSString)
+            }
+        }
+    }
+
+    func removeAll() {
+        storage.removeAllObjects()
+    }
+}
+
+/// 合并并发的相同请求，避免同一时间对同一 key 发出重复网络请求；单个调用方取消时不影响其他等待者
+actor RequestCoalescer<Value: Sendable> {
+    private var inFlight: [String: Task<Value, Error>] = [:]
+
+    func run(key: String, operation: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        let task: Task<Value, Error>
+        if let existing = inFlight[key] {
+            task = existing
+        } else {
+            let created = Task {
+                try await operation()
+            }
+            inFlight[key] = created
+            task = created
+            Task {
+                _ = try? await created.value
+                self.clear(key: key, task: created)
+            }
+        }
+        return try await HTTP.awaitCancellable(task)
+    }
+
+    private func clear(key: String, task: Task<Value, Error>) {
+        if inFlight[key] == task { inFlight[key] = nil }
     }
 }
 

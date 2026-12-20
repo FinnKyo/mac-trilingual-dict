@@ -117,16 +117,22 @@ enum JapaneseNumerals {
             let full = key == "日" && value == 1 && out.last?.surface.hasSuffix("月") == true
                 ? "ついたち" : counterReading(value, counter)
             let surface = numSurface + key
+            let hasDurationChu = counterEnd < ms.count && ms[counterEnd].surface == "中" && durationCounters.contains(key)
             if !isKanji, let v = value, full == reading(of: v) + counter.kana {
-                // 阿拉伯数字 + 规则读音（2024年、3人）：只给量词注音，不在数字上方堆一长串读音
+                // 阿拉伯数字 + 规则读音（2024年、3人、1年中）：只给量词（及后面的「中」）注音，不在数字上方堆一长串读音
                 out.append(Morpheme(surface: numSurface, reading: nil, lemma: nil))
-                out.append(Morpheme(surface: key, reading: counter.kana, lemma: nil))
+                if hasDurationChu {
+                    out.append(Morpheme(surface: key + "中", reading: counter.kana + "じゅう", lemma: nil))
+                    counterEnd += 1
+                } else {
+                    out.append(Morpheme(surface: key, reading: counter.kana, lemma: nil))
+                }
             } else {
                 // 一人、二十歳、三日 这类有固定词条的，可以点击查询
                 let special = value.map { counter.exact[$0] != nil } ?? false
                 var m = Morpheme(surface: surface, reading: full, lemma: special && isKanji ? surface : nil)
                 // 一日中、一年中 的「中」读じゅう，和前面合成一个词注音
-                if counterEnd < ms.count, ms[counterEnd].surface == "中", durationCounters.contains(key) {
+                if hasDurationChu {
                     m.surface += "中"
                     m.reading = full + "じゅう"
                     m.lemma = m.lemma.map { $0 + "中" }
@@ -267,7 +273,9 @@ enum JapaneseNumerals {
             if let whole = c.lastDigit[d] { return head + whole }
             switch d {
             case 1 where c.geminates: return head + "いっ" + geminated
-            case 6 where c.geminates: return head + "ろっ" + geminated
+            // 「ろく」与「ひゃく」同属 く 尾音，只对 は行、か行 促音化（ろっぽん、ろっかい），さ行、た行不变（ろくさつ、ろくさい、ろくてん）
+            case 6 where c.geminates && (c.geminated != nil || c.kana.first.map(isKRow) == true):
+                return head + "ろっ" + geminated
             case 8 where c.geminates: return head + "はっ" + geminated
             case 3: return head + "さん" + (c.afterN ?? c.kana)
             case 4: return head + "よん" + (c.afterFour ?? c.kana)

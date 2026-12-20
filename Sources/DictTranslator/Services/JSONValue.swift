@@ -1,7 +1,7 @@
 import Foundation
 
 /// 各服务返回的 JSON 结构多变（同一字段可能是字符串、数组或对象），用宽松的方式读取。
-struct JSONValue {
+struct JSONValue: @unchecked Sendable {
     let raw: Any?
 
     init(_ raw: Any?) { self.raw = raw }
@@ -66,6 +66,8 @@ struct JSONValue {
     }
 }
 
+private let htmlTagRegex = try! NSRegularExpression(pattern: "<[^>]+>")
+
 extension String {
     /// 片假名转平假名（比较读音用）
     var hiragana: String {
@@ -74,7 +76,7 @@ extension String {
 
     /// 去掉返回内容中的 <b> 等 HTML 标签
     var strippingHTML: String {
-        replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        htmlTagRegex.stringByReplacingMatches(in: self, range: NSRange(startIndex..., in: self), withTemplate: "")
             .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")

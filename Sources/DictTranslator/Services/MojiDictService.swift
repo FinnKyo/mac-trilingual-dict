@@ -21,7 +21,16 @@ enum MojiDictService {
 
     private static let searchCache = Cache<[JapaneseCandidate]>()
     private static let entryCache = Cache<JapaneseEntry>()
-    private static let audioCache = Cache<URL>()
+    /// 音频 CDN 链接可能带时效签名，20 分钟后过期重取
+    private static let audioCache = Cache<URL>(countLimit: 200, ttl: 20 * 60)
+    private static let searchCoalescer = RequestCoalescer<[JapaneseCandidate]>()
+    private static let entryCoalescer = RequestCoalescer<JapaneseEntry>()
+
+    private static let originRegex = try! NSRegularExpression(pattern: #"^[A-Za-z][A-Za-z .\-']*"#)
+    private static let rubyNotationRegex = try! NSRegularExpression(
+        pattern: #"<ruby[^>]*><rb>(.*?)</rb>.*?<rt[^>]*hiragana="([^"]*)"[^>]*>.*?</ruby>|<span[^>]*>(.*?)</span>"#,
+        options: [.dotMatchesLineSeparators]
+    )
 
     // MARK: - 查词
 
@@ -98,25 +107,31 @@ enum MojiDictService {
     /// 搜索日语词条。输入中文时返回对应的日语词（「学习」→ 学習、習う、学ぶ…）
     static func search(_ text: String) async throws -> [JapaneseCandidate] {
         if let hit = searchCache[text] { return hit }
-        guard let url = HTTP.url(restURL + "/api/v2/search/all", query: ["text": text, "types": String(wordType), "highlight": "false"]) else {
-            throw TranslatorError.badResponse
+        return try await searchCoalescer.run(key: text) {
+            if let hit = searchCache[text] { return hit }
+            guard let url = HTTP.url(restURL + "/api/v2/search/all", query: ["text": text, "types": String(wordType), "highlight": "false"]) else {
+                throw TranslatorError.badResponse
+            }
+            var req = URLRequest(url: url)
+            restHeaders.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+            let candidates = try await HTTP.json(req)["word"]["list"].array.compactMap(parseCandidate)
+            searchCache[text] = candidates
+            return candidates
         }
-        var req = URLRequest(url: url)
-        restHeaders.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
-        let candidates = try await HTTP.json(req)["word"]["list"].array.compactMap(parseCandidate)
-        searchCache[text] = candidates
-        return candidates
     }
 
     static func fetchEntry(id: String) async throws -> JapaneseEntry {
         if let hit = entryCache[id] { return hit }
-        let result = try await callFunction("nlt-fetchManyLatestWords", [
-            "itemsJson": [["objectId": id]],
-            "skipAccessories": false,
-        ])
-        guard let item = result["result"].array.first, let entry = parseEntry(item) else { throw TranslatorError.empty }
-        entryCache[id] = entry
-        return entry
+        return try await entryCoalescer.run(key: id) {
+            if let hit = entryCache[id] { return hit }
+            let result = try await callFunction("nlt-fetchManyLatestWords", [
+                "itemsJson": [["objectId": id]],
+                "skipAccessories": false,
+            ])
+            guard let item = result["result"].array.first, let entry = parseEntry(item) else { throw TranslatorError.empty }
+            entryCache[id] = entry
+            return entry
+        }
     }
 
     /// 真人发音的音频地址。type：单词 102，例句 103
@@ -129,6 +144,10 @@ enum MojiDictService {
         }
         audioCache[key] = url
         return url
+    }
+
+    static func invalidateAudioCache(id: String, type: Int) {
+        audioCache["\(type)#\(id)"] = nil
     }
 
     // MARK: - 选择最相关的词条
@@ -284,7 +303,8 @@ enum MojiDictService {
 
     /// 外来语释义开头的原词：「computer（电子）计算机，电脑」→（computer, （电子）计算机，电脑）
     private static func splitOrigin(_ chinese: String) -> (String, String)? {
-        guard let r = chinese.range(of: #"^[A-Za-z][A-Za-z .\-']*"#, options: .regularExpression) else { return nil }
+        guard let m = originRegex.firstMatch(in: chinese, range: NSRange(chinese.startIndex..., in: chinese)),
+              let r = Range(m.range, in: chinese) else { return nil }
         let origin = chinese[r].trimmingCharacters(in: .whitespaces)
         let rest = chinese[r.upperBound...].trimmingCharacters(in: .whitespaces)
         guard origin.count >= 2, !rest.isEmpty else { return nil }
@@ -293,11 +313,9 @@ enum MojiDictService {
 
     /// MOJi 例句自带的注音（<ruby><rb>食べ</rb>…<rt hiragana="たべ">），比本地分词更准确
     static func rubyTokens(fromNotation html: String) -> [RubyToken]? {
-        let pattern = #"<ruby[^>]*><rb>(.*?)</rb>.*?<rt[^>]*hiragana="([^"]*)"[^>]*>.*?</ruby>|<span[^>]*>(.*?)</span>"#
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return nil }
         let ns = html as NSString
         var tokens: [RubyToken] = []
-        for m in re.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+        for m in rubyNotationRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
             if m.range(at: 1).location != NSNotFound {
                 let surface = ns.substring(with: m.range(at: 1)).strippingHTML
                 let reading = ns.substring(with: m.range(at: 2))

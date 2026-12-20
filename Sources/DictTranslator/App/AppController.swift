@@ -16,6 +16,9 @@ final class AppController: NSObject, NSMenuDelegate {
         setupStatusItem()
         setupHotkeys()
         SelectionController.shared.start()
+        // 后台预热本地词典与词向量，避免首次查询卡住主线程
+        JapaneseAnalyzer.prewarm()
+        LanguageIdentifier.prewarm()
 
         if !Permissions.isAccessibilityTrusted || !UserDefaults.standard.bool(forKey: SettingsKeys.onboardingShown) {
             showSettings(tab: .permissions)

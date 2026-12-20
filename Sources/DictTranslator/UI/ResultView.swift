@@ -98,8 +98,8 @@ struct ResultView: View {
                 ChineseEnglishView(entry: $0, follow: { vm.follow($0) })
             }
         case (.zh, .ja, true):
-            // 机器翻译在上；MOJi 搜到的日语词（可能只是字面相近）作为参考放在下面
-            translationSection(target: target, footer: (vm.chineseJapanese.value ?? nil).map { AnyView(relatedJapanese($0)) })
+            // 机器翻译在上；MOJi 搜到的日语词（含加载与错误状态）作为参考放在下面
+            translationSection(target: target, footer: AnyView(chineseJapaneseFooter))
         default:
             translationSection(target: target)
         }
@@ -191,10 +191,30 @@ struct ResultView: View {
         }
     }
 
+    /// 中文单词的日语词典补充：正确展示加载中、失败重试与同形异义/对应词
+    @ViewBuilder private var chineseJapaneseFooter: some View {
+        switch vm.chineseJapanese {
+        case .idle, .loaded(nil):
+            EmptyView()
+        case .loading:
+            RuleLine()
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在查询日语词典…").font(.system(size: 11)).foregroundStyle(Theme.tertiary)
+            }
+        case .failed(let msg):
+            RuleLine()
+            ErrorRow(message: "日语词典：\(msg)", retry: vm.retry)
+        case .loaded(let entry?):
+            relatedJapanese(entry)
+        }
+    }
+
     /// footer：译文下方补充的内容
     private func translationSection(target: Lang, footer: AnyView? = nil) -> some View {
         let state = vm.translations[target] ?? .idle
-        let badge = state.value?.engineName
+        let streaming = vm.streamingTargets.contains(target)
+        let badge = state.value.map { streaming ? "\($0.engineName) · 生成中…" : $0.engineName }
         return SectionCard(title: target.displayName, badge: badge) {
             switch state {
             case .idle, .loading:
@@ -202,16 +222,16 @@ struct ResultView: View {
             case .failed(let msg):
                 ErrorRow(message: msg, retry: vm.retry)
             case .loaded(let mt):
-                translationBody(target: target, mt: mt)
+                translationBody(target: target, mt: mt, streaming: streaming)
             }
             if let footer { footer }
         }
     }
 
-    private func translationBody(target: Lang, mt: MachineTranslation) -> some View {
+    private func translationBody(target: Lang, mt: MachineTranslation, streaming: Bool = false) -> some View {
         HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .leading, spacing: 4) {
-                if target == .ja, let tokens = vm.translationTokens[.ja], !tokens.isEmpty {
+                if target == .ja, !streaming, let tokens = vm.translationTokens[.ja], !tokens.isEmpty {
                     FuriganaText(tokens: tokens, fontSize: 15, onWordTap: { vm.follow($0, as: .ja) })
                 } else {
                     Text(mt.text)
@@ -223,8 +243,8 @@ struct ResultView: View {
             Spacer(minLength: 0)
             VStack(spacing: 2) {
                 IconButton(systemName: "doc.on.doc", help: "复制") { Pasteboard.copy(mt.text) }
-                // 有道的句子发音时好时坏（单词没问题），译文用系统语音朗读；太长的不朗读
-                if let voice = target.speechVoice, mt.text.count < (target == .en ? 300 : 200) {
+                // 有道的句子发音时好时坏（单词没问题），译文用系统语音朗读；流式生成中或太长的不朗读
+                if !streaming, let voice = target.speechVoice, mt.text.count < (target == .en ? 300 : 200) {
                     IconButton(systemName: "speaker.wave.2", help: "朗读") {
                         AudioPlayer.shared.play(.speech(text: mt.text, language: voice))
                     }

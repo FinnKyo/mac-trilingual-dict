@@ -10,13 +10,13 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
     @Published var pinned = false
     @Published var statusMessage: String?
     @Published var focusToken = 0
-    /// 下一次聚焦输入框时把光标放在末尾（划词、截图带入文字时，方便直接修改）；否则保持系统默认（全选）
+    /// 下一次聚焦输入框时把光标放在末尾（划词、截图带入文字时，方便直接修改）；否则保持全选
     private(set) var caretAtEnd = false
 
     static let width: CGFloat = 480
     private var width: CGFloat { Self.width }
-    /// 输入框、标题栏、状态行占用的高度
-    private let chromeHeight: CGFloat = 130
+    /// 标题栏 + 输入框 + 状态行的实时测量高度（随多行输入动态变化，避免硬编码导致底部裁切）
+    private var chromeHeight: CGFloat = 90
     private let preferredResultHeight: CGFloat = 520
     /// 结果区最大高度：不超过 520，且保证整个窗口不超出屏幕
     @Published private(set) var resultMaxHeight: CGFloat = 520
@@ -31,8 +31,12 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
     private var anchor: Anchor = .top(0)
     private var originX: CGFloat = 0
     private var visibleFrame: NSRect = .zero
-    /// 当前位置下窗口最高能有多高
-    private var availableHeight: CGFloat = 600
+    /// 屏幕在当前位置允许的最大总高度
+    private var rawAvailableHeight: CGFloat = 650
+    /// 结合结果区上限后的窗口最大高度
+    private var availableHeight: CGFloat {
+        min(rawAvailableHeight, chromeHeight + preferredResultHeight)
+    }
     /// 程序自己移动窗口时 windowDidMove 也会触发，要和用户拖动区分开
     private var isPlacing = false
     /// 窗口显示期间监听其他 App 里的鼠标点击，点到窗口外就收起
@@ -73,12 +77,6 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         startOutsideClickMonitor()
-        // App 激活完成后系统可能把焦点交给其他窗口（如设置窗口），再确认一次
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self, self.panel.isVisible, !self.panel.isKeyWindow else { return }
-            self.panel.makeKeyAndOrderFront(nil)
-            self.focusToken += 1
-        }
         if let text {
             vm.lookup(text)
         } else {
@@ -86,20 +84,11 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
             vm.resumeIfInterrupted()
         }
         focusToken += 1
-        if caretAtEnd { placeCaretAtEnd() }
-    }
-
-    /// 聚焦后输入框默认全选；从划词 / 截图带入的文字，光标放到末尾更方便修改。
-    /// 文字赋值、聚焦都是异步生效的，会重置选区，所以等它们落定后再放，并补一次
-    private func placeCaretAtEnd() {
-        for delay in [0.1, 0.3] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.panel.isVisible, let editor = self.panel.firstResponder as? NSTextView else { return }
-                let end = editor.string.utf16.count
-                if editor.selectedRange() != NSRange(location: end, length: 0) {
-                    editor.setSelectedRange(NSRange(location: end, length: 0))
-                }
-            }
+        // App 激活完成后系统可能把焦点交给其他窗口（如设置窗口），仅在当前面板丢焦点时再确认一次
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.panel.isVisible, !self.panel.isKeyWindow else { return }
+            self.panel.makeKeyAndOrderFront(nil)
+            self.focusToken += 1
         }
     }
 
@@ -172,6 +161,13 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
         outsideClickMonitor = nil
     }
 
+    func updateChromeHeight(_ h: CGFloat) {
+        let measured = max(60, ceil(h))
+        guard abs(measured - chromeHeight) > 0.5 else { return }
+        chromeHeight = measured
+        recalcResultMaxHeight()
+    }
+
     func updateHeight(_ contentHeight: CGFloat) {
         let h = ceil(min(max(contentHeight, 60), availableHeight))
         let target = frame(height: h)
@@ -180,6 +176,13 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
     }
 
     // MARK: - 位置
+
+    private func recalcResultMaxHeight() {
+        let next = max(120, availableHeight - chromeHeight)
+        if abs(next - resultMaxHeight) > 0.5 {
+            resultMaxHeight = next
+        }
+    }
 
     private func frame(height h: CGFloat) -> NSRect {
         var y: CGFloat
@@ -202,8 +205,8 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
         self.anchor = anchor
         originX = x
         visibleFrame = vf
-        availableHeight = min(available, chromeHeight + preferredResultHeight)
-        resultMaxHeight = max(120, availableHeight - chromeHeight)
+        rawAvailableHeight = max(200, available)
+        recalcResultMaxHeight()
         setFrame(frame(height: min(panel.frame.height, availableHeight)))
     }
 
@@ -243,8 +246,8 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
         anchor = .top(f.maxY)
         originX = f.minX
         visibleFrame = vf
-        availableHeight = min(max(f.maxY - vf.minY, 200), chromeHeight + preferredResultHeight)
-        resultMaxHeight = max(120, availableHeight - chromeHeight)
+        rawAvailableHeight = max(f.maxY - vf.minY, 200)
+        recalcResultMaxHeight()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -257,25 +260,175 @@ final class InputPanelController: NSObject, NSWindowDelegate, ObservableObject {
     }
 }
 
+/// 原生 NSTextView 输入框：自动随内容在 1~8 行间增高、正确处理输入法组字与回车提交（⇧⏎ / ⌥⏎ 换行）、同步定位光标无需延时 hack
+private struct AutoGrowingTextView: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let focusToken: Int
+    let caretAtEnd: Bool
+    @Binding var measuredHeight: CGFloat
+    let onSubmit: () -> Void
+
+    static let font = NSFont.systemFont(ofSize: 16)
+    static let minHeight: CGFloat = 22
+    static let maxHeight: CGFloat = 176   // 约 8 行
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.hasHorizontalScroller = false
+
+        let tv = SubmitTextView()
+        tv.delegate = context.coordinator
+        tv.onSubmit = { [weak coord = context.coordinator] in coord?.parent.onSubmit() }
+        tv.font = Self.font
+        tv.textColor = .labelColor
+        tv.insertionPointColor = .labelColor
+        tv.drawsBackground = false
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainerInset = NSSize(width: 0, height: 1)
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.widthTracksTextView = true
+        tv.placeholderText = placeholder
+        tv.string = text
+
+        scroll.documentView = tv
+        context.coordinator.textView = tv
+        context.coordinator.updateHeight(for: tv)
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = context.coordinator.textView else { return }
+        if !tv.hasMarkedText(), tv.string != text {
+            tv.string = text
+            tv.needsDisplay = true
+            context.coordinator.updateHeight(for: tv)
+        }
+        if context.coordinator.lastFocusToken != focusToken {
+            context.coordinator.lastFocusToken = focusToken
+            let caretEnd = caretAtEnd
+            // 同步聚焦并定位光标（窗口刚显示时若尚未成为 key，异步到本轮布局末尾再做一次）
+            let applyFocus = {
+                guard let window = tv.window else { return }
+                if window.firstResponder !== tv {
+                    window.makeFirstResponder(tv)
+                }
+                let len = tv.string.utf16.count
+                if caretEnd {
+                    tv.setSelectedRange(NSRange(location: len, length: 0))
+                } else {
+                    tv.setSelectedRange(NSRange(location: 0, length: len))
+                }
+                tv.scrollRangeToVisible(tv.selectedRange())
+            }
+            if tv.window != nil {
+                applyFocus()
+            } else {
+                DispatchQueue.main.async(execute: applyFocus)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: AutoGrowingTextView
+        weak var textView: SubmitTextView?
+        var lastFocusToken = -1
+
+        init(_ parent: AutoGrowingTextView) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = textView else { return }
+            let newValue = tv.string
+            if parent.text != newValue {
+                parent.text = newValue
+            }
+            tv.needsDisplay = true
+            updateHeight(for: tv)
+        }
+
+        func updateHeight(for tv: NSTextView) {
+            guard let container = tv.textContainer, let layout = tv.layoutManager else { return }
+            layout.ensureLayout(for: container)
+            let used = layout.usedRect(for: container).height + tv.textContainerInset.height * 2
+            let clamped = min(max(ceil(used), AutoGrowingTextView.minHeight), AutoGrowingTextView.maxHeight)
+            if abs(parent.measuredHeight - clamped) > 0.5 {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.measuredHeight = clamped
+                }
+            }
+        }
+    }
+
+    final class SubmitTextView: NSTextView {
+        var onSubmit: (() -> Void)?
+        var placeholderText: String = ""
+
+        override func keyDown(with event: NSEvent) {
+            // Return / Enter（keyCode 36 / 76）：输入法未组字且未按 Shift/Option 时提交翻译；按 Shift/Option 插入换行
+            if (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if mods.intersection([.shift, .option, .control]).isEmpty {
+                    onSubmit?()
+                    return
+                }
+                insertNewline(nil)
+                return
+            }
+            super.keyDown(with: event)
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            if string.isEmpty, !hasMarkedText(), !placeholderText.isEmpty {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font ?? AutoGrowingTextView.font,
+                    .foregroundColor: NSColor.placeholderTextColor,
+                ]
+                (placeholderText as NSString).draw(at: NSPoint(x: 0, y: textContainerInset.height), withAttributes: attrs)
+            }
+        }
+    }
+}
+
 struct InputTranslatorView: View {
     @ObservedObject var controller: InputPanelController
     @ObservedObject var vm: LookupViewModel
-    @FocusState private var focused: Bool
+    @State private var inputHeight: CGFloat = AutoGrowingTextView.minHeight
     @State private var resultHeight: CGFloat = 0
     @State private var debounce: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            inputField
-            if let msg = controller.statusMessage {
-                Text(msg)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.secondary)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: 0) {
+                header
+                inputField
+                if let msg = controller.statusMessage {
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
+            .reportHeight { controller.updateChromeHeight($0) }
+
             if vm.hasQuery {
                 Divider()
                 ScrollView {
@@ -293,8 +446,6 @@ struct InputTranslatorView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.rule))
         .fixedSize(horizontal: false, vertical: true)
         .reportHeight { controller.updateHeight($0) }
-        .onChange(of: controller.focusToken) { _, _ in focused = true }
-        .onAppear { focused = true }
     }
 
     private var header: some View {
@@ -318,19 +469,22 @@ struct InputTranslatorView: View {
 
     private var inputField: some View {
         HStack(alignment: .top, spacing: 6) {
-            TextField("输入中文 / English / 日本語，回车翻译", text: $vm.inputText, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.system(size: 16))
-                .lineLimit(1...8)
-                .focused($focused)
-                .onSubmit { submit() }
-                .onChange(of: vm.inputText) { _, newValue in scheduleLookup(newValue) }
+            AutoGrowingTextView(
+                text: $vm.inputText,
+                placeholder: "输入中文 / English / 日本語，回车翻译",
+                focusToken: controller.focusToken,
+                caretAtEnd: controller.caretAtEnd,
+                measuredHeight: $inputHeight,
+                onSubmit: submit
+            )
+            .frame(height: inputHeight)
+            .onChange(of: vm.inputText) { _, newValue in scheduleLookup(newValue) }
             if !vm.inputText.isEmpty {
                 IconButton(systemName: "xmark.circle.fill", help: "清空") {
                     debounce?.cancel()
                     vm.clear()
                     controller.statusMessage = nil
-                    focused = true
+                    controller.focusToken += 1
                 }
             }
         }

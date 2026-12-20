@@ -38,13 +38,16 @@ ditto "$LLAMA_FW" "$APP_DIR/Contents/Frameworks/llama.framework"
 
 echo "==> 签名"
 # 优先使用开发者证书（重新编译后系统权限不会失效），没有则用临时签名
+# 先单独签嵌套的 llama.framework 再签主 .app，避免使用已弃用的 codesign --deep
 IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')}"
 if [ -n "$IDENTITY" ]; then
   echo "    使用证书: $IDENTITY"
-  codesign --force --deep --options runtime --timestamp=none --sign "$IDENTITY" "$APP_DIR"
+  codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$APP_DIR/Contents/Frameworks/llama.framework"
+  codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$APP_DIR"
 else
   echo "    未找到开发者证书，使用 ad-hoc 签名（每次重新编译后需要重新授权辅助功能）"
-  codesign --force --deep --sign - "$APP_DIR"
+  codesign --force --sign - "$APP_DIR/Contents/Frameworks/llama.framework"
+  codesign --force --sign - "$APP_DIR"
 fi
 codesign --verify --deep --strict "$APP_DIR"
 

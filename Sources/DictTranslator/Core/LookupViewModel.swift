@@ -23,6 +23,31 @@ enum Loadable<T> {
     }
 }
 
+/// 查询依赖集合：默认走真实服务，单元测试可注入轻量 mock，无需连外网即可测状态机、重试与流式输出
+struct LookupServices: Sendable {
+    var identifyAmbiguous: @Sendable (String) async -> Lang
+    var translate: @MainActor @Sendable (String, Lang, Lang, (@MainActor @Sendable (MachineTranslation) -> Void)?) async throws -> MachineTranslation
+    var lookupEnglish: @Sendable (String) async throws -> EnglishEntry?
+    var lookupJapanese: @Sendable (String, String?) async throws -> JapaneseEntry?
+    var lookupKokugo: @Sendable (String, String?) async throws -> KokugoEntry?
+    var lookupChineseEnglish: @Sendable (String) async throws -> ChineseEnglishEntry?
+    var lookupChineseJapanese: @Sendable (String) async throws -> ChineseJapaneseEntry?
+    var furigana: @Sendable (String) async -> [RubyToken]
+
+    static let live = LookupServices(
+        identifyAmbiguous: { await LanguageIdentifier.resolveAmbiguous($0).lang },
+        translate: { text, from, to, onPartial in
+            try await MachineTranslator.translate(text, from: from, to: to, onPartial: onPartial)
+        },
+        lookupEnglish: { try await YoudaoDictService.lookupEnglish($0) },
+        lookupJapanese: { try await MojiDictService.lookup($0, preferredId: $1) },
+        lookupKokugo: { try await WeblioService.daijisen($0, reading: $1) },
+        lookupChineseEnglish: { try await YoudaoDictService.lookupChineseEnglish($0) },
+        lookupChineseJapanese: { try await MojiDictService.chineseToJapanese($0) },
+        furigana: { await FuriganaService.tokensAsync(for: $0) }
+    )
+}
+
 /// 一次查询的完整状态（输入翻译窗持有一个实例）
 @MainActor
 final class LookupViewModel: ObservableObject {
@@ -50,6 +75,8 @@ final class LookupViewModel: ObservableObject {
     // 机器翻译
     @Published private(set) var translations: [Lang: Loadable<MachineTranslation>] = [:]
     @Published private(set) var translationTokens: [Lang: [RubyToken]] = [:]
+    /// 正在流式输出译文的目标语言（本地混元模型逐字生成期间）
+    @Published private(set) var streamingTargets: Set<Lang> = []
 
     struct HistoryItem {
         var text: String
@@ -58,10 +85,15 @@ final class LookupViewModel: ObservableObject {
     }
     @Published private(set) var history: [HistoryItem] = []
 
+    private let services: LookupServices
     private var generation = 0
     private var tasks: [Task<Void, Never>] = []
     /// 查询进行中被 cancel()（窗口关闭）打断，下次打开窗口时要重新查
     private var interrupted = false
+
+    init(services: LookupServices = .live) {
+        self.services = services
+    }
 
     var hasQuery: Bool { !text.isEmpty }
 
@@ -74,22 +106,23 @@ final class LookupViewModel: ObservableObject {
 
     /// 中文单词的日语机器翻译照搬了字形、日语里意思却不同（床 → 床「地板」）时，那个日语同形词
     var japaneseFalseFriend: JapaneseCandidate? {
-        guard sourceLang == .zh, isWord, let entry = chineseJapanese.value ?? nil,
+        guard sourceLang == .zh, isWord, !streamingTargets.contains(.ja),
+              let entry = chineseJapanese.value ?? nil,
               let mt = translations[.ja]?.value?.text else { return nil }
         return FalseFriendDetector.falseFriend(text, translation: mt, candidates: entry.candidates, equivalents: entry.equivalents)
     }
 
-    /// 还有部分结果在加载中
+    /// 还有部分结果在加载或流式生成中
     var isLoading: Bool {
-        isDetecting || englishEntry.isLoading || japaneseEntry.isLoading || japaneseKokugo.isLoading
+        isDetecting || !streamingTargets.isEmpty
+            || englishEntry.isLoading || japaneseEntry.isLoading || japaneseKokugo.isLoading
             || chineseEnglish.isLoading || chineseJapanese.isLoading || translations.values.contains { $0.isLoading }
     }
 
-    /// 只有文字构成判断不了中日的汉字文本（命令、学习…）才允许手动切换；手动切换过的可以再切回来。
-    /// 含「们 东 吃」或「経 駅」这类只有一边用的字时不会判错，不提供切换
+    /// 无假名、无简体专属字、无日本独有新字体时允许一键切换中文 / 日语（兼容中日通用词与繁体中文）
     var canToggleChineseJapanese: Bool {
         guard !isDetecting, sourceLang != .en, LanguageDetector.isChineseOrJapaneseCandidate(text) else { return false }
-        return forcedSourceLang != nil || LanguageDetector.analyze(text) == .ambiguous
+        return forcedSourceLang != nil || LanguageDetector.allowsChineseJapaneseToggle(text)
     }
 
     /// 纯汉字文本由识别服务判断中文 / 日语；forcedLang 为手动指定的源语言，entryId 为指定的 MOJi 词条
@@ -122,8 +155,9 @@ final class LookupViewModel: ObservableObject {
             sourceLang = .zh
             isWord = QueryClassifier.isWordLike(t, lang: .zh)
             isDetecting = true
+            let identify = services.identifyAmbiguous
             run { [weak self] in
-                let lang = await LanguageIdentifier.resolveAmbiguous(t).lang
+                let lang = await identify(t)
                 guard let self, gen == self.generation else { return }
                 self.isDetecting = false
                 self.start(t, lang: lang, gen: gen)
@@ -134,40 +168,79 @@ final class LookupViewModel: ObservableObject {
     private func start(_ t: String, lang: Lang, gen: Int) {
         sourceLang = lang
         isWord = QueryClassifier.isWordLike(t, lang: lang)
-        sourceTokens = lang == .ja ? FuriganaService.tokens(for: t) : []
+        if lang == .ja {
+            let furigana = services.furigana
+            run { [weak self] in
+                let tokens = await furigana(t)
+                self?.apply(gen) { $0.sourceTokens = tokens }
+            }
+        } else {
+            sourceTokens = []
+        }
 
         for target in lang.targets {
-            translations[target] = .loading
-            run { [weak self] in
-                let r: Loadable<MachineTranslation>
-                do { r = .loaded(try await MachineTranslator.translate(t, from: lang, to: target)) }
-                catch { r = .failed(error.friendlyMessage) }
-                guard let self, gen == self.generation else { return }
-                self.translations[target] = r
-                if case .loaded(let mt) = r {
-                    if target == .ja { self.translationTokens[.ja] = FuriganaService.tokens(for: mt.text) }
-                }
-            }
+            startTranslation(t, from: lang, to: target, gen: gen)
         }
 
         guard isWord else { return }
         switch lang {
         case .en:
-            load(\.englishEntry, gen: gen) { try await YoudaoDictService.lookupEnglish(t) }
+            let fn = services.lookupEnglish
+            load(\.englishEntry, gen: gen) { try await fn(t) }
         case .ja:
-            let entryId = preferredEntryId
-            load(\.japaneseEntry, gen: gen, { try await MojiDictService.lookup(t, preferredId: entryId) }) { vm, r in
-                // 国语辞典按词条的原形和读音查；MOJi 没有这个词时用原文再试一次
-                switch r {
-                case .loaded(let entry?):
-                    vm.load(\.japaneseKokugo, gen: gen) { try await WeblioService.daijisen(entry.headword, reading: entry.reading) }
-                case .loaded(nil): vm.load(\.japaneseKokugo, gen: gen) { try await WeblioService.daijisen(t) }
-                default: break
-                }
-            }
+            startJapaneseWord(t, gen: gen)
         case .zh:
-            load(\.chineseEnglish, gen: gen) { try await YoudaoDictService.lookupChineseEnglish(t) }
-            load(\.chineseJapanese, gen: gen) { try await MojiDictService.chineseToJapanese(t) }
+            let fnEn = services.lookupChineseEnglish
+            let fnJa = services.lookupChineseJapanese
+            load(\.chineseEnglish, gen: gen) { try await fnEn(t) }
+            load(\.chineseJapanese, gen: gen) { try await fnJa(t) }
+        }
+    }
+
+    private func startTranslation(_ t: String, from lang: Lang, to target: Lang, gen: Int) {
+        apply(gen) {
+            $0.translations[target] = .loading
+            $0.streamingTargets.remove(target)
+            $0.translationTokens[target] = nil
+        }
+        let translateFn = services.translate
+        let furiganaFn = services.furigana
+        run { [weak self] in
+            let r: Loadable<MachineTranslation>
+            do {
+                let mt = try await translateFn(t, lang, target) { [weak self] partial in
+                    self?.apply(gen) {
+                        $0.streamingTargets.insert(target)
+                        $0.translations[target] = .loaded(partial)
+                    }
+                }
+                r = .loaded(mt)
+            } catch {
+                r = .failed(error.friendlyMessage)
+            }
+            guard let self, gen == self.generation else { return }
+            self.streamingTargets.remove(target)
+            self.translations[target] = r
+            if case .loaded(let mt) = r, target == .ja {
+                let tokens = await furiganaFn(mt.text)
+                self.apply(gen) { $0.translationTokens[.ja] = tokens }
+            }
+        }
+    }
+
+    private func startJapaneseWord(_ t: String, gen: Int) {
+        let entryId = preferredEntryId
+        let lookupJa = services.lookupJapanese
+        let lookupKokugo = services.lookupKokugo
+        load(\.japaneseEntry, gen: gen, { try await lookupJa(t, entryId) }) { vm, r in
+            // 国语辞典按词条的原形和读音查；MOJi 没有这个词时用原文再试一次
+            switch r {
+            case .loaded(let entry?):
+                vm.load(\.japaneseKokugo, gen: gen) { try await lookupKokugo(entry.headword, entry.reading) }
+            case .loaded(nil):
+                vm.load(\.japaneseKokugo, gen: gen) { try await lookupKokugo(t, nil) }
+            default: break
+            }
         }
     }
 
@@ -187,14 +260,53 @@ final class LookupViewModel: ObservableObject {
         lookup(item.text, forcedLang: item.lang, entryId: item.entryId)
     }
 
+    /// 仅重试失败的区块（保留已经成功加载的词典/译文结果，避免界面闪烁）；如果尚无有效结果则整体重查
     func retry() {
-        lookup(text, forcedLang: forcedSourceLang, entryId: preferredEntryId)
+        guard !text.isEmpty else { return }
+        guard hasFailures else {
+            lookup(text, forcedLang: forcedSourceLang, entryId: preferredEntryId)
+            return
+        }
+        let gen = generation
+        let t = text
+        let lang = sourceLang
+        for target in lang.targets where translations[target]?.isFailed == true {
+            startTranslation(t, from: lang, to: target, gen: gen)
+        }
+        guard isWord else { return }
+        switch lang {
+        case .en:
+            if englishEntry.isFailed {
+                let fn = services.lookupEnglish
+                load(\.englishEntry, gen: gen) { try await fn(t) }
+            }
+        case .ja:
+            if japaneseEntry.isFailed {
+                startJapaneseWord(t, gen: gen)
+            } else if japaneseKokugo.isFailed {
+                let lookupKokugo = services.lookupKokugo
+                if let entry = japaneseEntry.value ?? nil {
+                    load(\.japaneseKokugo, gen: gen) { try await lookupKokugo(entry.headword, entry.reading) }
+                } else {
+                    load(\.japaneseKokugo, gen: gen) { try await lookupKokugo(t, nil) }
+                }
+            }
+        case .zh:
+            if chineseEnglish.isFailed {
+                let fn = services.lookupChineseEnglish
+                load(\.chineseEnglish, gen: gen) { try await fn(t) }
+            }
+            if chineseJapanese.isFailed {
+                let fn = services.lookupChineseJapanese
+                load(\.chineseJapanese, gen: gen) { try await fn(t) }
+            }
+        }
     }
 
     /// 窗口关闭时打断了查询：重新打开时接着查（取消的请求不会显示成错误）
     func resumeIfInterrupted() {
         guard interrupted, hasQuery else { return }
-        retry()
+        lookup(text, forcedLang: forcedSourceLang, entryId: preferredEntryId)
     }
 
     func clear() {
@@ -214,6 +326,7 @@ final class LookupViewModel: ObservableObject {
         if isLoading { interrupted = true }
         tasks.forEach { $0.cancel() }
         tasks = []
+        streamingTargets = []
         generation += 1
     }
 
@@ -228,6 +341,7 @@ final class LookupViewModel: ObservableObject {
         chineseJapanese = .idle
         translations = [:]
         translationTokens = [:]
+        streamingTargets = []
     }
 
     private func run(_ body: @escaping @MainActor () async -> Void) {

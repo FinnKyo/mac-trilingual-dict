@@ -4,20 +4,26 @@ import Foundation
 enum YoudaoDictService {
     /// le: "en" 英汉/汉英, "ja" 日汉/汉日（只用于语言识别的收录判断）
     private static let cache = Cache<JSONValue>()
+    private static let coalescer = RequestCoalescer<JSONValue>()
+    private static let parenRegex = try! NSRegularExpression(pattern: #"\([^)]*\)|（[^）]*）"#)
+    private static let posRegex = try! NSRegularExpression(pattern: #"^((?:[a-z]+\.\s*(?:&|和|/)?\s*)+)\s*(.+)$"#, options: [.dotMatchesLineSeparators])
 
     static func fetch(_ query: String, le: String, session: URLSession = HTTP.session) async throws -> JSONValue {
         // 同一个词在返回、重试、补充词条时会重复查询，缓存成功的结果
         let key = "\(le)|\(query)"
         if let hit = cache[key] { return hit }
-        guard let url = HTTP.url("https://dict.youdao.com/jsonapi",
-                                 query: ["q": query, "le": le, "client": "web", "keyfrom": "webdict"]) else {
-            throw TranslatorError.badResponse
+        return try await coalescer.run(key: key) {
+            if let hit = cache[key] { return hit }
+            guard let url = HTTP.url("https://dict.youdao.com/jsonapi",
+                                     query: ["q": query, "le": le, "client": "web", "keyfrom": "webdict"]) else {
+                throw TranslatorError.badResponse
+            }
+            var req = URLRequest(url: url)
+            req.setValue("https://dict.youdao.com/", forHTTPHeaderField: "Referer")
+            let value = try await HTTP.json(req, session: session)
+            cache[key] = value
+            return value
         }
-        var req = URLRequest(url: url)
-        req.setValue("https://dict.youdao.com/", forHTTPHeaderField: "Referer")
-        let value = try await HTTP.json(req, session: session)
-        cache[key] = value
-        return value
     }
 
     struct Presence {
@@ -54,7 +60,7 @@ enum YoudaoDictService {
                 var t = part.trimmingCharacters(in: .whitespaces)
                 // 「(助数詞)枚」这类带用法标注的是别的义项（量词等），不是对应词；词后的括号是读音（夫(おつと)），去掉
                 if t.hasPrefix("(") || t.hasPrefix("（") { continue }
-                t = t.replacingOccurrences(of: #"\([^)]*\)|（[^）]*）"#, with: "", options: .regularExpression)
+                t = parenRegex.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: "")
                     .trimmingCharacters(in: .whitespaces)
                 if !t.isEmpty, !terms.contains(t) { terms.append(t) }
             }
@@ -124,9 +130,7 @@ enum YoudaoDictService {
 
     /// "v. 跑，奔跑" → (v., 跑，奔跑)
     static func splitPOS(_ text: String) -> EnglishEntry.Definition {
-        let pattern = #"^((?:[a-z]+\.\s*(?:&|和|/)?\s*)+)\s*(.+)$"#
-        if let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
-           let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        if let m = posRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
            let r1 = Range(m.range(at: 1), in: text), let r2 = Range(m.range(at: 2), in: text) {
             return .init(pos: text[r1].trimmingCharacters(in: .whitespaces), text: String(text[r2]))
         }

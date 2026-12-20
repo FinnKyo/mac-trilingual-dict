@@ -86,13 +86,24 @@ struct MachineTranslation: Hashable {
 enum MachineTranslator {
     private static let cache = Cache<MachineTranslation>()
 
-    static func translate(_ text: String, from: Lang, to: Lang) async throws -> MachineTranslation {
+    static func invalidateCache() {
+        cache.removeAll()
+    }
+
+    static func cacheKey(chain: [TranslationEngine], availability: [Bool], from: Lang, to: Lang, text: String) -> String {
+        let chainSpec = zip(chain, availability).map { "\($0.rawValue):\($1 ? 1 : 0)" }.joined(separator: ",")
+        return "\(chainSpec)|\(from.rawValue)|\(to.rawValue)|\(text)"
+    }
+
+    static func translate(_ text: String, from: Lang, to: Lang,
+                          onPartial: (@MainActor (MachineTranslation) -> Void)? = nil) async throws -> MachineTranslation {
         let text = QueryClassifier.joinSoftWraps(text)
         let chain = TranslationEngine.chain
         guard let first = chain.first else {
             throw TranslatorError.unavailable("没有启用任何句子翻译服务（设置 › 通用 › 句子翻译服务）")
         }
-        let key = "\(chain.map(\.rawValue).joined(separator: ","))|\(from.rawValue)|\(to.rawValue)|\(text)"
+        let availability = chain.map(\.isAvailable)
+        let key = cacheKey(chain: chain, availability: availability, from: from, to: to, text: text)
         if let hit = cache[key] { return hit }
 
         var errors: [String] = []
@@ -102,12 +113,16 @@ enum MachineTranslator {
                 errors.append("\(e.shortName)：\(e.unavailableReason)")
                 continue
             }
+            let engineName = e == first ? e.shortName : "\(e.shortName)（\(first.shortName) \(first.isAvailable ? "失败" : first.unavailableReason)）"
             do {
-                let text = try await translateChunked(text, engine: e, from: from, to: to)
-                // 用的不是排在第一的服务（未下载 / 出错）时在来源里注明，不让用户误以为是首选服务翻译的
-                let name = e == first ? e.shortName : "\(e.shortName)（\(first.shortName) \(first.isAvailable ? "失败" : first.unavailableReason)）"
-                let result = MachineTranslation(text: text, engineName: name)
-                cache[key] = result
+                let translated = try await translateChunked(text, engine: e, from: from, to: to) { partial in
+                    onPartial?(MachineTranslation(text: partial, engineName: engineName))
+                }
+                let result = MachineTranslation(text: translated, engineName: engineName)
+                // 首选服务因临时网络/接口出错而降级时不缓存，下次查询仍优先尝试首选服务
+                if e == first || !first.isAvailable {
+                    cache[key] = result
+                }
                 return result
             } catch {
                 if Task.isCancelled { throw CancellationError() }
@@ -119,13 +134,22 @@ enum MachineTranslator {
 
     /// 长文按段落切成不超过 1000 字的片段逐段翻译再拼回（Bing 网页接口单次上限 1000 字；
     /// 本地模型单次最多输出 4K token，整篇一次翻译会被截断，也会长时间占住模型）
-    private static func translateChunked(_ text: String, engine: TranslationEngine, from: Lang, to: Lang) async throws -> String {
+    private static func translateChunked(_ text: String, engine: TranslationEngine, from: Lang, to: Lang,
+                                         onPartial: (@MainActor (String) -> Void)? = nil) async throws -> String {
         var joined = ""
-        for (i, chunk) in TextChunker.chunks(of: text).enumerated() {
+        let chunks = TextChunker.chunks(of: text)
+        for (i, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
-            let translated = try await run(engine, chunk.text, from: from, to: to)
-            if i > 0 { joined += chunk.startsLine ? "\n" : (to == .en ? " " : "") }
-            joined += translated
+            let sep = i > 0 ? (chunk.startsLine ? "\n" : (to == .en ? " " : "")) : ""
+            let prefix = joined + sep
+            let translated = try await run(engine, chunk.text, from: from, to: to) { partial in
+                let combined = prefix + partial
+                Task { @MainActor in onPartial?(combined) }
+            }
+            joined = prefix + translated
+            if chunks.count > 1, i < chunks.count - 1 {
+                onPartial?(joined)
+            }
         }
         // 翻译服务常在换行前留下多余的空格
         let result = joined
@@ -137,11 +161,12 @@ enum MachineTranslator {
         return result
     }
 
-    private static func run(_ engine: TranslationEngine, _ text: String, from: Lang, to: Lang) async throws -> String {
+    private static func run(_ engine: TranslationEngine, _ text: String, from: Lang, to: Lang,
+                            onPartial: (@Sendable (String) -> Void)? = nil) async throws -> String {
         switch engine {
         case .bing: return try await BingTranslateService.translate(text, from: from, to: to)
         case .hyMT2_7B, .hyMT2_1_8B:
-            return try await HyMTService.translate(text, from: from, to: to, model: engine.localModel!)
+            return try await HyMTService.translate(text, from: from, to: to, model: engine.localModel!, onPartial: onPartial)
         }
     }
 }

@@ -3,6 +3,14 @@ import Foundation
 /// 为日文文本生成假名注音：优先用 MeCab + IPADic（带词的原形，可点击查词），
 /// 词典不可用时退回系统分词器（CFStringTokenizer，多音字、数量词常读错）
 enum FuriganaService {
+    /// 后台线程生成假名注音，避免长文分词或首次加载 IPADic 时阻塞主线程
+    static func tokensAsync(for text: String) async -> [RubyToken] {
+        guard !text.isEmpty else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            tokens(for: text)
+        }.value
+    }
+
     static func tokens(for text: String) -> [RubyToken] {
         guard !text.isEmpty else { return [] }
         guard let morphemes = JapaneseAnalyzer.analyze(text) else { return systemTokens(for: text) }

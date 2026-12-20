@@ -1,37 +1,61 @@
 import SwiftUI
 import AppKit
 
-/// 自动换行的横向排布
+/// 自动换行的横向排布（带布局缓存，避免 sizeThatFits / placeSubviews / explicitAlignment 重复测量全部子视图）
 struct FlowLayout: Layout {
     var spacing: CGFloat = 0
     var lineSpacing: CGFloat = 2
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(subviews, maxWidth: proposal.width ?? .infinity).size
+    struct CacheData {
+        var sizes: [CGSize] = []
+        var lastMaxWidth: CGFloat = -1
+        var offsets: [CGPoint] = []
+        var totalSize: CGSize = .zero
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let offsets = arrange(subviews, maxWidth: bounds.width).offsets
-        for (v, p) in zip(subviews, offsets) {
-            v.place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: ProposedViewSize(v.sizeThatFits(.unspecified)))
+    func makeCache(subviews: Subviews) -> CacheData {
+        CacheData(sizes: subviews.map { $0.sizeThatFits(.unspecified) })
+    }
+
+    func updateCache(_ cache: inout CacheData, subviews: Subviews) {
+        cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        cache.lastMaxWidth = -1
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) -> CGSize {
+        ensureArranged(subviews, maxWidth: proposal.width ?? .infinity, cache: &cache)
+        return cache.totalSize
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) {
+        ensureArranged(subviews, maxWidth: bounds.width, cache: &cache)
+        for (i, v) in subviews.enumerated() where i < cache.offsets.count {
+            let p = cache.offsets[i]
+            v.place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: ProposedViewSize(cache.sizes[i]))
         }
     }
 
     /// 基线取首行第一个 / 末行最后一个子视图的，和同一行的其他文字对齐
     func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
-                           subviews: Subviews, cache: inout ()) -> CGFloat? {
+                           subviews: Subviews, cache: inout CacheData) -> CGFloat? {
         guard guide == .firstTextBaseline || guide == .lastTextBaseline, !subviews.isEmpty else { return nil }
-        let offsets = arrange(subviews, maxWidth: bounds.width).offsets
+        ensureArranged(subviews, maxWidth: bounds.width, cache: &cache)
         let i = guide == .firstTextBaseline ? 0 : subviews.count - 1
-        return bounds.minY + offsets[i].y + subviews[i].dimensions(in: .unspecified)[guide]
+        guard i < cache.offsets.count else { return nil }
+        return bounds.minY + cache.offsets[i].y + subviews[i].dimensions(in: .unspecified)[guide]
     }
 
-    /// 逐个从左往右排，放不下就换行；返回每个子视图相对左上角的位置和整体大小
-    private func arrange(_ subviews: Subviews, maxWidth: CGFloat) -> (offsets: [CGPoint], size: CGSize) {
+    /// 逐个从左往右排，放不下就换行；相同宽度直接复用缓存结果
+    private func ensureArranged(_ subviews: Subviews, maxWidth: CGFloat, cache: inout CacheData) {
+        if cache.sizes.count != subviews.count {
+            cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+            cache.lastMaxWidth = -1
+        }
+        guard abs(cache.lastMaxWidth - maxWidth) > 0.25 else { return }
         var offsets: [CGPoint] = []
+        offsets.reserveCapacity(cache.sizes.count)
         var x: CGFloat = 0, y: CGFloat = 0, lineHeight: CGFloat = 0, widest: CGFloat = 0
-        for v in subviews {
-            let s = v.sizeThatFits(.unspecified)
+        for s in cache.sizes {
             if x > 0, x + s.width > maxWidth {
                 y += lineHeight + lineSpacing
                 x = 0
@@ -42,7 +66,9 @@ struct FlowLayout: Layout {
             widest = max(widest, x - spacing)
             lineHeight = max(lineHeight, s.height)
         }
-        return (offsets, CGSize(width: min(widest, maxWidth), height: y + lineHeight))
+        cache.lastMaxWidth = maxWidth
+        cache.offsets = offsets
+        cache.totalSize = CGSize(width: min(widest, maxWidth), height: y + lineHeight)
     }
 }
 
@@ -155,25 +181,35 @@ private struct FuriganaLine: View {
         return out
     }
 
+    /// 缓存字符串测量宽度，避免父视图重绘时重复做 CoreText 宽度计算
+    private static let widthCache = Cache<CGFloat>(countLimit: 2000)
+
     /// 读音比正文宽时怎么摆：旁边是不带注音的字，读音可以伸到它上方（最多半个字，否则「月給で」会显示成「月給 で」）；
     /// 旁边也有注音时不能伸过去，并留一点间隙，否则两边的读音会连成一串（「一日中雨」的 いちにちじゅうあめ）。
     /// 两边都没有注音时按辞书排版直接伸出两侧，不加宽
     private static func layoutRuby(_ units: inout [Unit], fontSize: CGFloat) {
-        let rubyFont = NSFont.systemFont(ofSize: rubySize(fontSize))
+        let rubyPt = rubySize(fontSize)
+        let rubyFont = NSFont.systemFont(ofSize: rubyPt)
         let bodyFont = NSFont.systemFont(ofSize: fontSize)
-        // 实际量出宽度（按字数估算会偏宽，汉字之间出现空隙）
-        func measure(_ s: String, _ font: NSFont) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: font]).width) }
-        let gap = rubySize(fontSize) * 0.25
+        // 实际量出宽度（按字数估算会偏宽，汉字之间出现空隙），结果缓存复用
+        func measure(_ s: String, _ pt: CGFloat, _ font: NSFont) -> CGFloat {
+            let key = "\(Int(pt * 10))|\(s)"
+            if let hit = widthCache[key] { return hit }
+            let w = ceil((s as NSString).size(withAttributes: [.font: font]).width)
+            widthCache[key] = w
+            return w
+        }
+        let gap = rubyPt * 0.25
         for i in units.indices {
             guard let r = units[i].reading else { continue }
             let leftFree = i == 0 || units[i - 1].reading == nil
             let rightFree = i + 1 >= units.count || units[i + 1].reading == nil
             if leftFree && rightFree { continue }
-            let bodyWidth = measure(units[i].surface + units[i].trailing, bodyFont)
+            let bodyWidth = measure(units[i].surface + units[i].trailing, fontSize, bodyFont)
             // 读音允许超出正文框的距离；负数表示要往里收
             let left = leftFree ? fontSize * 0.5 : -gap / 2
             let right = rightFree ? fontSize * 0.5 : -gap / 2
-            let width = measure(r, rubyFont) - left - right
+            let width = measure(r, rubyPt, rubyFont) - left - right
             if width > bodyWidth {
                 units[i].width = width
                 units[i].rubyOffset = (right - left) / 2

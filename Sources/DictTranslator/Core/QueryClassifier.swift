@@ -40,7 +40,7 @@ enum QueryClassifier {
             guard !prev.isEmpty, !next.isEmpty, prev.count >= wrapWidth,
                   let last = prev.unicodeScalars.last, let first = next.unicodeScalars.first,
                   !sentenceEnd.contains(last) || prev.count >= fullWidth,
-                  next.range(of: listItem, options: .regularExpression) == nil
+                  !isListItem(next)
                     // 写满的行后面以「・」开头：是被折断的人名（エド・デイビー），不是列表
                     || (dotLines == 1 && prev.count >= fullWidth && !sentenceEnd.contains(last) && (next.hasPrefix("・") || next.hasPrefix("·"))) else {
                 out += "\n" + lines[i]
@@ -60,7 +60,11 @@ enum QueryClassifier {
     }
 
     private static let sentenceEnd = CharacterSet(charactersIn: "。！？!?．.…：:;；」』）)】〕\"”’")
-    private static let listItem = #"^([-–•・●○■□◆▪*·※]|\d{1,2}[.)、．]|[①-⑳]|[(（]\d{1,2}[)）]|[a-zA-Z][.)]\s)"#
+    private static let listItemRegex = try! NSRegularExpression(pattern: #"^([-–•・●○■□◆▪*·※]|\d{1,2}[.)、．]|[①-⑳]|[(（]\d{1,2}[)）]|[a-zA-Z][.)]\s)"#)
+
+    private static func isListItem(_ line: String) -> Bool {
+        listItemRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+    }
 
     static func normalize(_ text: String) -> String {
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines)

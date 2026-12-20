@@ -24,6 +24,7 @@ final class ModelDownloader: NSObject, ObservableObject {
         let handle: FileHandle
         var received: Int64
         var status = 0
+        var writeError: Error?
         var lastReport = Date.distantPast
         init(model: LocalModel, handle: FileHandle, received: Int64) {
             self.model = model
@@ -32,7 +33,15 @@ final class ModelDownloader: NSObject, ObservableObject {
         }
     }
 
+    private enum PendingAction {
+        case resume
+        case cancel
+    }
+
     private var tasks: [LocalModel: URLSessionDataTask] = [:]
+    /// 已取消但尚未完成文件关闭回调的任务，避免与立刻触发的「继续/取消」竞争同一个 .part 文件
+    private var closingTasks: [LocalModel: Int] = [:]
+    private var pendingActions: [LocalModel: PendingAction] = [:]
     private var sourceIndex: [LocalModel: Int] = [:]
     /// 用户主动暂停 / 取消的任务，结束回调里不当作失败
     private var stoppedByUser: Set<Int> = []
@@ -57,10 +66,17 @@ final class ModelDownloader: NSObject, ObservableObject {
 
     func phase(_ model: LocalModel) -> Phase { phases[model] ?? .idle }
 
+    #if DEBUG
+    func setPhaseForTesting(_ model: LocalModel, _ phase: Phase) {
+        phases[model] = phase
+    }
+    #endif
+
     /// 重新检查磁盘上的文件（用户可能在 Finder 里删掉了模型）；上次没下完的显示为「已暂停」
     func refreshInstalled() {
         installed = Set(LocalModel.allCases.filter(\.isInstalled))
-        for model in LocalModel.allCases where tasks[model] == nil {
+        for model in LocalModel.allCases where tasks[model] == nil && closingTasks[model] == nil {
+            if phase(model) == .verifying { continue }
             if installed.contains(model) {
                 if case .failed = phase(model) { continue }
                 phases[model] = .idle
@@ -74,7 +90,13 @@ final class ModelDownloader: NSObject, ObservableObject {
     }
 
     func download(_ model: LocalModel) {
-        guard tasks[model] == nil, !installed.contains(model) else { return }
+        guard tasks[model] == nil, !installed.contains(model), phase(model) != .verifying else { return }
+        if closingTasks[model] != nil {
+            // 等待上一个任务把 FileHandle 刷盘并关闭后再真正启动，避免双句柄并发写盘
+            pendingActions[model] = .resume
+            phases[model] = .downloading(received: partSize(model) ?? 0, total: model.byteSize)
+            return
+        }
         let fm = FileManager.default
         try? fm.createDirectory(at: LocalModel.directory, withIntermediateDirectories: true)
         let part = model.partURL
@@ -107,8 +129,16 @@ final class ModelDownloader: NSObject, ObservableObject {
     }
 
     func pause(_ model: LocalModel) {
-        guard let task = tasks.removeValue(forKey: model) else { return }
+        guard let task = tasks.removeValue(forKey: model) else {
+            if closingTasks[model] != nil {
+                pendingActions[model] = nil
+                phases[model] = .paused(received: partSize(model) ?? 0, total: model.byteSize)
+            }
+            return
+        }
         stoppedByUser.insert(task.taskIdentifier)
+        closingTasks[model] = task.taskIdentifier
+        pendingActions[model] = nil
         task.cancel()
         phases[model] = .paused(received: partSize(model) ?? 0, total: model.byteSize)
     }
@@ -117,9 +147,14 @@ final class ModelDownloader: NSObject, ObservableObject {
     func cancel(_ model: LocalModel) {
         if let task = tasks.removeValue(forKey: model) {
             stoppedByUser.insert(task.taskIdentifier)
+            closingTasks[model] = task.taskIdentifier
+            pendingActions[model] = .cancel
             task.cancel()
+        } else if closingTasks[model] != nil {
+            pendingActions[model] = .cancel
+        } else {
+            try? FileManager.default.removeItem(at: model.partURL)
         }
-        try? FileManager.default.removeItem(at: model.partURL)
         sourceIndex[model] = nil
         phases[model] = .idle
     }
@@ -128,16 +163,38 @@ final class ModelDownloader: NSObject, ObservableObject {
         cancel(model)
         HyMTService.unload(model)
         try? FileManager.default.removeItem(at: model.fileURL)
+        MachineTranslator.invalidateCache()
         refreshInstalled()
     }
 
     // MARK: - 下载结束
 
-    private func finished(_ model: LocalModel, taskId: Int, status: Int, error: Error?) {
-        if stoppedByUser.remove(taskId) != nil { return }
+    private func finished(_ model: LocalModel, taskId: Int, status: Int, error: Error?, writeError: Error?) {
+        let wasClosing = closingTasks[model] == taskId
+        if wasClosing { closingTasks[model] = nil }
+        if stoppedByUser.remove(taskId) != nil {
+            if let action = pendingActions.removeValue(forKey: model) {
+                switch action {
+                case .cancel:
+                    try? FileManager.default.removeItem(at: model.partURL)
+                    phases[model] = .idle
+                case .resume:
+                    download(model)
+                }
+            } else if case .paused = phase(model) {
+                // 文件句柄已刷盘关闭，刷新为精确的已下载字节数
+                phases[model] = .paused(received: partSize(model) ?? 0, total: model.byteSize)
+            }
+            return
+        }
         guard tasks[model]?.taskIdentifier == taskId else { return }
         tasks[model] = nil
         let size = partSize(model) ?? 0
+
+        if let writeError {
+            phases[model] = .failed("写入磁盘失败（\(writeError.localizedDescription)），已下载 \(bytes(size))")
+            return
+        }
 
         let ok = (200..<300).contains(status)
         if let error, ok {
@@ -146,6 +203,12 @@ final class ModelDownloader: NSObject, ObservableObject {
             return
         }
         guard ok else {
+            // 416 Range Not Satisfiable：本地 .part 偏移超出服务器文件范围，清空后从头下载
+            if status == 416 {
+                try? FileManager.default.removeItem(at: model.partURL)
+                download(model)
+                return
+            }
             // 这个下载源连不上或不可用：换下一个源从断点继续（各源文件相同，SHA-256 一致）
             let next = (sourceIndex[model] ?? 0) + 1
             if next < model.downloadURLs.count {
@@ -177,6 +240,7 @@ final class ModelDownloader: NSObject, ObservableObject {
                     do {
                         try FileManager.default.moveItem(at: part, to: model.fileURL)
                         self.phases[model] = .idle
+                        MachineTranslator.invalidateCache()
                     } catch {
                         self.phases[model] = .failed("保存模型失败：\(error.localizedDescription)")
                     }
@@ -248,6 +312,7 @@ extension ModelDownloader: URLSessionDataDelegate {
         do {
             try job.handle.write(contentsOf: data)
         } catch {
+            job.writeError = error
             dataTask.cancel()
             return
         }
@@ -267,11 +332,12 @@ extension ModelDownloader: URLSessionDataDelegate {
         try? job.handle.synchronize()
         try? job.handle.close()
         let status = job.status
+        let writeError = job.writeError
         // 状态码不对时是我们自己取消的（completionHandler(.cancel)），不是网络错误；没收到响应（status 0）时保留错误
         let failure: Error? = (200..<300).contains(status) || status == 0 ? error : nil
         let model = job.model
         Task { @MainActor in
-            self.finished(model, taskId: task.taskIdentifier, status: status, error: failure)
+            self.finished(model, taskId: task.taskIdentifier, status: status, error: failure, writeError: writeError)
         }
     }
 }

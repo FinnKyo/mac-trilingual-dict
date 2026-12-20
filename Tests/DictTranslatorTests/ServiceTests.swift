@@ -28,9 +28,11 @@ final class LanguageTests: XCTestCase {
         XCTAssertEqual(LanguageDetector.analyze("学校"), .ambiguous)
         XCTAssertEqual(LanguageDetector.analyze("寿司"), .ambiguous)
         XCTAssertEqual(LanguageDetector.analyze("大丈夫"), .ambiguous)
-        // 生僻简体字（不在 GB2312，但有对应繁体）算中文
+        // 生僻简体字（不在 GB2312，但有对应繁体）算中文；日本新字体算 japaneseExclusive；繁体常用字算 traditionalChinese
         XCTAssertEqual(LanguageDetector.hanOrigin(of: "镕"), .chineseOnly)
-        XCTAssertEqual(LanguageDetector.hanOrigin(of: "経"), .japaneseOnly)
+        XCTAssertEqual(LanguageDetector.hanOrigin(of: "経"), .japaneseExclusive)
+        XCTAssertEqual(LanguageDetector.hanOrigin(of: "響"), .japaneseOnly)
+        XCTAssertEqual(LanguageDetector.hanOrigin(of: "們"), .traditionalChinese)
         XCTAssertEqual(LanguageDetector.hanOrigin(of: "学"), .shared)
     }
 

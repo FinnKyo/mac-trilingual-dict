@@ -28,6 +28,11 @@ enum JapaneseAnalyzer {
 
     static var isAvailable: Bool { tokenizer != nil }
 
+    /// 启动后在后台预热 IPADic 词典，避免首次查日语时阻塞主线程
+    static func prewarm() {
+        Task.detached(priority: .utility) { _ = tokenizer }
+    }
+
     /// 返回覆盖全文的片段（MeCab 跳过的空白、换行作为无读音的片段补回）；词典不可用时返回 nil
     static func analyze(_ text: String) -> [Morpheme]? {
         guard let tokenizer else { return nil }

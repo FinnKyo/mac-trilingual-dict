@@ -3,6 +3,9 @@ import Vision
 import VisionKit
 
 enum OCRService {
+    /// 官方建议复用同一个 ImageAnalyzer 实例，避免每次 OCR 重新加载模型与资源
+    @MainActor private static let analyzer = ImageAnalyzer()
+
     /// 优先用系统「实况文本」（VisionKit）：能识别竖排日文（漫画、小说，Vision 的文字识别对竖排一个字都读不出），
     /// 并且自己会按段落合并折行、处理英文断词。不可用或没读到文字时退回 Vision
     static func recognizeText(in cgImage: CGImage) async throws -> String {
@@ -14,7 +17,7 @@ enum OCRService {
         guard ImageAnalyzer.isSupported else { return nil }
         var configuration = ImageAnalyzer.Configuration([.text])
         configuration.locales = ["ja-JP", "zh-Hans", "en-US"]
-        guard let analysis = try? await ImageAnalyzer().analyze(cgImage, orientation: .up, configuration: configuration) else { return nil }
+        guard let analysis = try? await MainActor.run(body: { analyzer }).analyze(cgImage, orientation: .up, configuration: configuration) else { return nil }
         return analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

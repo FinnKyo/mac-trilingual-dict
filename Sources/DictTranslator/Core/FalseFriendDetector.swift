@@ -54,11 +54,13 @@ enum FalseFriendDetector {
         senses(of: c).contains { $0 == word || (word.count >= 2 && $0.contains(word)) }
     }
 
+    private static let parenRegex = try! NSRegularExpression(pattern: #"（[^）]*）|\([^)]*\)"#)
+
     /// 「[名·形动] 便利；方便；合适（俗）」→ ["便利", "方便", "合适"]
     static func senses(of c: JapaneseCandidate) -> [String] {
         var s = c.excerpt
         if s.hasPrefix("["), let close = s.firstIndex(of: "]") { s = String(s[s.index(after: close)...]) }
-        s = s.replacingOccurrences(of: #"（[^）]*）|\([^)]*\)"#, with: "", options: .regularExpression)
+        s = parenRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
         return s.components(separatedBy: CharacterSet(charactersIn: "；;，,、/：:。"))
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
